@@ -39,6 +39,20 @@ node_modules/
 
 
 
-документы
 # Local environment secrets
 .env
+.env.*
+!.env.example
+
+# Frontend
+node_modules/
+dist/
+
+# Local documents
+документы/
+
+# Old Docker configuration
+docker-compose.old.yml
+
+# Logs
+*.log
