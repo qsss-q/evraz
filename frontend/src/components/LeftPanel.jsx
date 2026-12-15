@@ -3,6 +3,7 @@ import {
   configure,
   generateSchedule,
   getActiveRun,
+  getBattery,
   getActiveSettings,
   getEquipment,
   getMachines,
@@ -37,10 +38,10 @@ const CHIP_OK = 'border border-[#10B981]/30 bg-[#10B981]/10 text-[#059669] hover
 const CHIP_OFF = 'border border-red-200 bg-red-50 text-red-600 hover:bg-red-100';
 
 export default function LeftPanel({ ovens = [] }) {
-  const [step, setStep] = useState(15);
+  const [step, setStep] = useState(null);
+  const [nominalStep, setNominalStep] = useState(840 / 69);
   const [algorithm, setAlgorithm] = useState('b1_fifo');
   const [scheme, setScheme] = useState('9-2');
-  const [shiftText, setShiftText] = useState('Окно смены 08:00 – 20:00');
   const [idleText, setIdleText] = useState('Порог просрочки до срыва графика 30 мин');
 
   // данные из БД
@@ -50,6 +51,7 @@ export default function LeftPanel({ ovens = [] }) {
   const [dbError, setDbError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [fileMenu, setFileMenu] = useState(null);
   // доступность печей по номерам: из живого API (unavailable) с локальной подсветкой
   const [unavailable, setUnavailable] = useState({});
   const fileRef = useRef(null);
@@ -63,15 +65,13 @@ export default function LeftPanel({ ovens = [] }) {
       .then((s) => {
         if (!alive) return;
         setSettings(s);
-        if (s.stepMinutes != null) setStep(s.stepMinutes);
-        const mapped = { FIFO: 'b1_fifo', IDLE_OPTIMIZATION: 'b2_idle', SMOOTH: 'b3_smooth' }[s.algorithm];
+        setStep(s.stepMinutes ?? null);
+        const mapped = { FIFO: 'b1_fifo', IDLE_OPTIMIZATION: 'b2_idle', SMOOTH: 'b3_smooth', b1_fifo: 'b1_fifo', b2_idle: 'b2_idle', b3_smooth: 'b3_smooth' }[s.algorithm];
         if (mapped) setAlgorithm(mapped);
-        if (s.shiftStart && s.shiftEnd) {
-          setShiftText(`Окно смены ${String(s.shiftStart).slice(0, 5)} – ${String(s.shiftEnd).slice(0, 5)}`);
-        }
         if (s.maxIdleMinutes != null) setIdleText(`Порог просрочки до срыва графика ${s.maxIdleMinutes} мин`);
       })
       .catch((e) => alive && setDbError(e.message));
+    getBattery().then(b => { if (alive) { setNominalStep(b.deltaMin); setScheme(b.serialityScheme); } }).catch(() => {});
     getEquipment()
       .then((list) => alive && setEquipment(list))
       .catch((e) => alive && setDbError(e.message));
@@ -113,7 +113,7 @@ export default function LeftPanel({ ovens = [] }) {
 
   // Печь из живого прогона: вывод из серии / возврат — слот пропускается, порядок тот же
   const toggleOven = async (num) => {
-    const next = !(unavailable[num] ?? false);
+    const next = !(unavailable[num] ?? (ovens.find(o => o.number === num)?.state === 'unavailable'));
     try {
       await setOvenAvailability(num, !next, next ? 'выведена оператором' : 'возврат в серию');
       setUnavailable((prev) => ({ ...prev, [num]: next }));
@@ -131,15 +131,13 @@ export default function LeftPanel({ ovens = [] }) {
     setBusy(true);
     setMessage('');
     try {
-      const win = shiftText.match(/(\d{1,2}):(\d{2})\D+(\d{1,2}):(\d{2})/);
       const idle = idleText.match(/(\d+)/);
-      if (settings) {
+      if (!settings) throw new Error('Активные настройки недоступны');
+      {
         const next = {
           ...settings,
           stepMinutes: step,
           algorithm,
-          shiftStart: win ? `${win[1].padStart(2, '0')}:${win[2]}` : settings.shiftStart,
-          shiftEnd: win ? `${win[3].padStart(2, '0')}:${win[4]}` : settings.shiftEnd,
           maxIdleMinutes: idle ? Number(idle[1]) : settings.maxIdleMinutes,
           defaultPriority: 1, // единый приоритет для совместимости с API
         };
@@ -156,8 +154,7 @@ export default function LeftPanel({ ovens = [] }) {
         // серийность — параметр батареи: пересборка симулятора под выбранную схему
         await configure({ seriality: scheme });
       }
-      const run = await generateSchedule();
-      setMessage(`График сформирован: ${run.totalOperations} операций (${run.algorithmCode || algorithm}, схема ${scheme})`);
+      await generateSchedule();
     } catch (e) {
       setMessage(`Ошибка: ${e.message}`);
     } finally {
@@ -174,8 +171,14 @@ export default function LeftPanel({ ovens = [] }) {
     setMessage('');
     try {
       if (fileKind.current === 'state') {
-        const state = await importStateFile(file);
-        setMessage(`Состояние батареи загружено: ${state.simMinutes} мин симуляции, симуляция на паузе`);
+        await importStateFile(file);
+        setMessage('Состояние батареи загружено.');
+        const battery = await getBattery();
+        setScheme(battery.serialityScheme);
+        setNominalStep(battery.deltaMin);
+        setUnavailable({});
+        const machines = await getMachines();
+        setMachineUnavailable(Object.fromEntries(machines.map(m => [m.code, Boolean(m.down)])));
         await logOperatorAction('Загружено состояние батареи из файла', 'SIMULATOR_IMPORT_STATE').catch(() => {});
       } else {
         const result = fileKind.current === 'machines'
@@ -194,12 +197,14 @@ export default function LeftPanel({ ovens = [] }) {
   };
 
   const pickFile = (kind) => {
+    setFileMenu(null);
     fileKind.current = kind;
     (kind === 'state' ? stateFileRef : fileRef).current?.click();
   };
 
   // Выгрузка результатов действующего прогона: план/факт/статусы в CSV (docs/04 §8)
   const exportResults = async () => {
+    setFileMenu(null);
     try {
       const run = await getActiveRun();
       if (!run?.id) {
@@ -244,19 +249,19 @@ export default function LeftPanel({ ovens = [] }) {
         <div className="mb-5">
           <label className="block text-[11px] text-slate-500 mb-1.5 font-medium">Допустимый шаг между выдачами, мин</label>
           <div className="flex items-center gap-2">
-            <button onClick={() => setStep(s => Math.max(0, s - 1))} className="w-8 h-8 border border-slate-300 rounded-md bg-white flex items-center justify-center hover:bg-slate-50 active:bg-slate-100 transition-colors text-slate-600 font-medium">-</button>
-            <input type="text" value={step} readOnly className="w-16 h-8 text-center border border-slate-300 rounded-md text-[13px] focus:outline-none text-slate-700 font-medium" />
-            <button onClick={() => setStep(s => s + 1)} className="w-8 h-8 border border-slate-300 rounded-md bg-white flex items-center justify-center hover:bg-slate-50 active:bg-slate-100 transition-colors text-slate-600 font-medium">+</button>
+            <button onClick={() => setStep(s => Math.max(1, (s ?? Math.round(nominalStep)) - 1))} className="w-8 h-8 border border-slate-300 rounded-md bg-white flex items-center justify-center hover:bg-slate-50 active:bg-slate-100 transition-colors text-slate-600 font-medium">-</button>
+            <input type="text" value={step ?? nominalStep.toFixed(2)} readOnly className="w-16 h-8 text-center border border-slate-300 rounded-md text-[13px] focus:outline-none text-slate-700 font-medium" />
+            <button onClick={() => setStep(s => (s ?? Math.round(nominalStep)) + 1)} className="w-8 h-8 border border-slate-300 rounded-md bg-white flex items-center justify-center hover:bg-slate-50 active:bg-slate-100 transition-colors text-slate-600 font-medium">+</button>
+            <button type="button" onClick={() => setStep(null)} className={`text-[11px] px-2 py-1 rounded border ${step == null ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-slate-200 text-slate-600'}`}>По модели</button>
           </div>
         </div>
 
         <div className="mb-6 space-y-3">
-          <input type="text" value={shiftText} onChange={(e) => setShiftText(e.target.value)} className="w-full border border-slate-300 rounded-md p-2 text-[13px] text-slate-700 bg-white hover:border-slate-400 transition-colors focus:outline-none" />
           <input type="text" value={idleText} onChange={(e) => setIdleText(e.target.value)} className="w-full border border-slate-300 rounded-md p-2 text-[13px] text-slate-700 bg-white hover:border-slate-400 transition-colors focus:outline-none" />
         </div>
 
         <div className="mb-6">
-          <label className="block text-[11px] text-slate-500 mb-2 font-medium">Доступность · печи (клик — вывести из серии)</label>
+          <label className="block text-[11px] text-slate-500 mb-2 font-medium">Доступность · печи</label>
           <div className="max-h-[92px] overflow-y-auto grid grid-cols-10 gap-1 mb-3 pr-1">
             {ovens.map((o) => {
               const off = unavailable[o.number] ?? o.state === 'unavailable';
@@ -291,23 +296,24 @@ export default function LeftPanel({ ovens = [] }) {
           <button onClick={handleGenerate} disabled={busy} className="w-full bg-[#2563EB] text-white rounded-md p-2.5 text-[13px] font-semibold shadow-sm hover:bg-blue-700 active:bg-blue-800 transition-colors disabled:opacity-60">{busy ? 'Формирую…' : 'Сформировать график'}</button>
           {message && <div className="text-[11px] text-slate-500">{message}</div>}
           <div className="flex gap-2.5">
-            <button onClick={() => pickFile('ovens')} disabled={busy} className="flex-1 border border-slate-200 bg-white rounded-md p-2 text-[13px] font-semibold text-slate-600 hover:bg-slate-50 transition-colors disabled:opacity-60">Загрузить данные</button>
-            <a href={stateExportUrl} title="Выгрузить состояние батареи в файл JSON"
-              className="flex-1 border border-slate-200 bg-white rounded-md p-2 text-[13px] font-semibold text-slate-600 hover:bg-slate-50 transition-colors text-center">Выгрузить</a>
-            <button onClick={() => pickFile('state')} disabled={busy} title="Загрузить состояние батареи из файла"
-              className="flex-1 border border-slate-200 bg-white rounded-md p-2 text-[13px] font-semibold text-slate-600 hover:bg-slate-50 transition-colors disabled:opacity-60">Восстановить</button>
+            <button type="button" disabled={busy} aria-expanded={fileMenu === 'import'} onClick={() => setFileMenu(m => m === 'import' ? null : 'import')} className="flex-1 border border-slate-200 rounded-md p-2 text-[13px] font-semibold text-slate-600 hover:bg-slate-50">Импорт</button>
+            <button type="button" disabled={busy} aria-expanded={fileMenu === 'export'} onClick={() => setFileMenu(m => m === 'export' ? null : 'export')} className="flex-1 border border-slate-200 rounded-md p-2 text-[13px] font-semibold text-slate-600 hover:bg-slate-50">Экспорт</button>
           </div>
-          <button onClick={exportResults} className="w-full border border-slate-200 bg-white rounded-md p-2 text-[13px] font-semibold text-slate-600 hover:bg-slate-50 transition-colors">
-            Выгрузка результатов (CSV)
-          </button>
+          {fileMenu === 'import' && <div className="border border-slate-200 rounded-md p-1 text-xs text-slate-700">
+            <button type="button" onClick={() => pickFile('ovens')} className="block w-full text-left p-2 hover:bg-slate-50 rounded">Справочник печей (CSV)</button>
+            <button type="button" onClick={() => pickFile('machines')} className="block w-full text-left p-2 hover:bg-slate-50 rounded">Справочник машин (CSV)</button>
+            <button type="button" onClick={() => pickFile('state')} className="block w-full text-left p-2 hover:bg-slate-50 rounded">Состояние батареи (JSON)</button>
+          </div>}
+          {fileMenu === 'export' && <div className="border border-slate-200 rounded-md p-1 text-xs text-slate-700">
+            <button type="button" onClick={exportResults} className="block w-full text-left p-2 hover:bg-slate-50 rounded">План и факт (CSV)</button>
+            <a href={stateExportUrl} onClick={() => setFileMenu(null)} className="block p-2 hover:bg-slate-50 rounded">Состояние батареи (JSON)</a>
+          </div>}
         </div>
       </div>
 
       <div className="bg-slate-50/80 p-5 border-t border-slate-200">
         <div className="flex justify-between items-center mb-3">
           <h3 className="font-bold text-[13px] text-slate-800">Справочник оборудования</h3>
-          <button onClick={() => pickFile('machines')} disabled={busy} title="Импорт справочника машин из CSV (docs/04 §3)"
-            className="text-blue-600 text-[11px] border border-blue-200 px-2.5 py-0.5 rounded-md bg-blue-50 hover:bg-blue-100 font-medium">Импорт CSV</button>
         </div>
         <table className="w-full text-[11px] text-left">
           <thead className="text-slate-400 border-b border-slate-200">

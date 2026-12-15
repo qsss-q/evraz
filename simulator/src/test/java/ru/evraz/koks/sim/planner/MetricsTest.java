@@ -73,7 +73,7 @@ class MetricsTest {
                 "B2 уважает готовность печи");
 
         var replay = Simulator.restore(sim.exportState());
-        replay.setPlan(b1);
+        replay.setPlan(b1, in.deltaMin());
         replay.advance(240);
         var m = Metrics.compute(replay, sim.simMinutes(), replay.simMinutes(), 5,
                 sim.config().cokingMin(), sim.config().loadMin());
@@ -81,7 +81,7 @@ class MetricsTest {
                 "M7: план B1 содержит печь, которая к слоту не успевает");
 
         var replay2 = Simulator.restore(sim.exportState());
-        replay2.setPlan(b2);
+        replay2.setPlan(b2, in.minIntervalMin());
         replay2.advance(240);
         var m2 = Metrics.compute(replay2, sim.simMinutes(), replay2.simMinutes(), 5,
                 sim.config().cokingMin(), sim.config().loadMin());

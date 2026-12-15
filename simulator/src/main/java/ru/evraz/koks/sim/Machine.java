@@ -33,6 +33,14 @@ public final class Machine {
         this.pos = startPos;
     }
 
+    /** Для прогноза нужны только позиция, освобождение и простой, не журнал работы. */
+    Machine copyForPrediction() {
+        Machine copy = new Machine(kind, name, pos);
+        copy.freeAt = freeAt;
+        copy.holdUntil = holdUntil;
+        return copy;
+    }
+
     /**
      * Момент, к которому машина доедет до целевой позиции и будет
      * приладена, если начнёт, как только освободится и выйдет из простоя.

@@ -332,6 +332,11 @@ public class SimulatorService {
         sim.setPlan(plannedStartsMin);
     }
 
+    /** Установить план и политику выбранной стратегии. */
+    public synchronized void applyPlan(double[] plannedStartsMin, double dispatchGapMin) {
+        sim.setPlan(plannedStartsMin, dispatchGapMin);
+    }
+
     /** Копия текущего плана живого прогона. */
     public synchronized double[] currentPlan() {
         return sim.plan();

@@ -70,7 +70,7 @@ class PlannerTest {
 
         // план реализуем: факт совпадает с планом — физический предел был честным
         var replay = Simulator.restore(sim.exportState());
-        replay.setPlan(b2);
+        replay.setPlan(b2, in.minIntervalMin());
         replay.advance(240);
         var h = replay.dischargeHistory();
         assertEquals(sim.discharges(), replay.planStart(), "план начинается с текущей выдачи");
@@ -88,7 +88,7 @@ class PlannerTest {
             assertEquals(in.slot(k), b1[k], 1e-9, "эталон держит нормативную сетку");
 
         var replay = Simulator.restore(sim.exportState());
-        replay.setPlan(b1);
+        replay.setPlan(b1, in.deltaMin());
         replay.advance(240);
         long late = replay.dischargeHistory().stream()
                 .filter(r -> r.actualMin() - r.plannedMin() > 5)
@@ -97,7 +97,7 @@ class PlannerTest {
 
         // на том же входе B2 просрочек не даёт
         var replay2 = Simulator.restore(sim.exportState());
-        replay2.setPlan(plan("b2_idle", in));
+        replay2.setPlan(plan("b2_idle", in), in.minIntervalMin());
         replay2.advance(240);
         // просрочки считаем только с начала плана: до него были догоняющие
         // выдачи после тугого хода — их задержка к плану отношения не имеет
@@ -149,7 +149,7 @@ class PlannerTest {
             var sim = jammed(120);
             var in = ScheduleInput.of(sim, 69);
             var replay = Simulator.restore(sim.exportState());
-            replay.setPlan(plan(code, in));
+            replay.setPlan(plan(code, in), ScheduleAlgorithms.byCode(code).dispatchGapMin(in));
             replay.advance(480);
             var m = Metrics.compute(replay, sim.simMinutes(), replay.simMinutes(),
                     5, sim.config().cokingMin(), sim.config().loadMin());

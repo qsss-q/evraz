@@ -32,11 +32,13 @@ public final class AlgorithmExperiment {
         for (var algorithm : ScheduleAlgorithms.all()) {
             var copy = Simulator.restore(snapshot);
             while (copy.simMinutes() < to - 1e-9) {
-                var plan = algorithm.build(ScheduleInput.of(copy, Integer.MAX_VALUE));
-                copy.setPlan(plan);
+                var input = ScheduleInput.of(copy, Integer.MAX_VALUE);
+                var plan = algorithm.build(input);
+                copy.setPlan(plan, algorithm.dispatchGapMin(input));
                 long step = (long) Math.min(Math.ceil(plan[plan.length - 1]), Math.ceil(to)) - (long) copy.simMinutes();
-                if (step <= 0) throw new IllegalStateException("План не продвигает модельное время");
-                copy.advance(step);
+                // У B1 конец номинального плана может оказаться в прошлом.
+                // Продвигаем время хотя бы на минуту, сохраняя физический порядок.
+                copy.advance(Math.max(1, step));
             }
             var m = Metrics.compute(copy, from, to, cfg.toleranceMin(), cfg.cokingMin(), cfg.loadMin());
             // No excluded ovens or skipped slots in this controlled scenario. Use a single

@@ -3,9 +3,9 @@ package ru.evraz.koks.sim.planner;
 /**
  * B1 FIFO — равномерный эталон (docs/05 §5). Выдачи строго по базовой сетке
  * k·Δt, готовность печей и занятость машин не учитываются: все срывы
- * «съезжают» на следующие печи цикла, поток возвращается к норме только
- * за счёт запаса батареи. Это нижняя граница, от которой считается
- * выигрыш B2 и B3.
+ * «съезжают» на следующие печи цикла. Политика исполнения не разрешает
+ * форсирование: соседние фактические выдачи разделяет не менее Δt.
+ * Это явно заданная контрольная стратегия, не универсальное правило завода.
  */
 public final class B1Fifo implements ScheduleAlgorithm {
 
@@ -14,6 +14,9 @@ public final class B1Fifo implements ScheduleAlgorithm {
 
     @Override
     public String title() { return "B1 FIFO"; }
+
+    @Override
+    public double dispatchGapMin(ScheduleInput input) { return input.deltaMin(); }
 
     @Override
     public double[] build(ScheduleInput input) {

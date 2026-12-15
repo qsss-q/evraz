@@ -1,5 +1,5 @@
 import {
-  Bar, BarChart, CartesianGrid, Cell, ReferenceLine, ResponsiveContainer,
+  Bar, BarChart, CartesianGrid, Cell, LabelList, ReferenceLine, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from 'recharts';
 import { fmtTime } from '../utils/format';
@@ -28,6 +28,7 @@ export default function ProductionAnalytics({ analytics, state, battery }) {
     plan: fmtTime(item.plannedAt),
     actual: fmtTime(item.actualAt),
   }));
+  const allDelaysZero = chartData.length > 0 && chartData.every((item) => item.delay === 0);
   const machineLoad = analytics?.machineUtilization ?? [];
   const failures = state?.counters
     ? state.counters.pushJams + state.counters.ovenFaults
@@ -77,7 +78,8 @@ export default function ProductionAnalytics({ analytics, state, battery }) {
                   <BarChart data={chartData} margin={{ top: 10, right: 5, left: -25, bottom: 5 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
                     <XAxis dataKey="name" tick={{ fontSize: 9, fill: '#64748B' }} interval="preserveStartEnd" />
-                    <YAxis tick={{ fontSize: 9, fill: '#64748B' }} allowDecimals={false} />
+                    <YAxis tick={{ fontSize: 9, fill: '#64748B' }} allowDecimals={false}
+                      domain={[0, (dataMax) => Math.max(maxAllowedDelay + 1, dataMax + 1)]} />
                     <Tooltip content={({ active, payload }) => {
                       if (!active || !payload?.length) return null;
                       const item = payload[0].payload;
@@ -93,11 +95,17 @@ export default function ProductionAnalytics({ analytics, state, battery }) {
                         <Cell key={`${item.ovenNumber}-${i}`}
                           fill={item.delay > maxAllowedDelay ? '#F97316' : '#2563EB'} />
                       ))}
+                      <LabelList dataKey="delay" position="top"
+                        formatter={(value) => value === 0 ? '0' : ''}
+                        fontSize={10} fill="#64748B" />
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
               </div>
             ) : <div className="h-[170px] flex items-center justify-center text-slate-400 text-[12px]">Выдачи ещё не начались. Нажмите «Пуск».</div>}
+            {allDelaysZero && (
+              <p className="mt-2 text-center text-[11px] text-slate-500">По последним {chartData.length} выдачам задержки составляют 0 мин.</p>
+            )}
           </div>
 
           <div className="rounded-lg border border-slate-200 p-3 min-w-0">

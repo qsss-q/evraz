@@ -18,6 +18,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import ru.evraz.koks.sim.Simulator;
 import ru.evraz.koks.sim.planner.Metrics;
+import ru.evraz.koks.sim.planner.LiveComparison;
 import ru.evraz.koks.sim.planner.ScheduleAlgorithm;
 import ru.evraz.koks.sim.planner.ScheduleAlgorithms;
 import ru.evraz.koks.sim.planner.ScheduleInput;
@@ -55,7 +56,7 @@ public class ScheduleRunService {
     /** Допуск опоздания, после которого операция просрочена (docs/05 §6, M1). */
     private static final double LATE_TOLERANCE_MIN = 5.0;
 
-    /** Окно сравнения по умолчанию: два оборота — чтобы ОЕЭ печей была измерима. */
+    /** Окно сравнения по умолчанию: 1680 мин (два оборота базовой модели). */
     private static final double DEFAULT_COMPARE_WINDOW_MIN = 2 * 840.0;
 
     private final SimulatorService simulator;
@@ -140,17 +141,18 @@ public class ScheduleRunService {
                         .filter(op -> op.getActualStart() == null)
                         .filter(op -> op.getOvenNumber() != null && inputOvenNumbers.contains(op.getOvenNumber()))
                         .toList();
-        double[] plan = applyManualCarryOver(algo.build(input), input, manualOps);
-        plan = applyShiftWindow(plan, active, input.minIntervalMin());
+        double dispatchGap = algo.dispatchGapMin(input);
+        double[] plan = applyManualCarryOver(algo.build(input), input, manualOps, dispatchGap);
 
+        // Окно смены хранится справочно: батарея работает непрерывно.
         // офлайн-реплей: копия батареи из того же снимка, тот же seed
         Simulator.BatteryState snapshot = simulator.snapshotState();
         long from = snapshot.simMin();
         long to = Math.max(from + 1, (long) Math.ceil(plan[plan.length - 1]));
-        ReplayOut replayed = replayPlan(snapshot, plan, from, to);
+        ReplayOut replayed = replayPlan(snapshot, plan, from, to, dispatchGap);
         Metrics.Result metrics = replayed.metrics();
 
-        simulator.applyPlan(plan);
+        simulator.applyPlan(plan, dispatchGap);
 
         ScheduleRun run = new ScheduleRun();
         run.setAlgorithm(algo.code());
@@ -318,18 +320,6 @@ public class ScheduleRunService {
         }
     }
 
-    private void validateManualTimeWindow(LocalDateTime start) {
-        org.example.coke_factory.entity.ScheduleSettings active =
-                settings.findFirstByActiveTrue().orElse(null);
-        if (active == null || active.getShiftStart() == null || active.getShiftEnd() == null) return;
-        LocalDateTime shiftStart = start.toLocalDate().atTime(active.getShiftStart());
-        LocalDateTime shiftEnd = start.toLocalDate().atTime(active.getShiftEnd());
-        if (start.isBefore(shiftStart) || start.plusMinutes(OPERATION_MINUTES).isAfter(shiftEnd)) {
-            throw new IllegalArgumentException("операция должна полностью помещаться в окно смены "
-                    + active.getShiftStart() + "–" + active.getShiftEnd());
-        }
-    }
-
     /** Порог опоздания уменьшается для более приоритетных операций (1..3). */
     private static double lateToleranceMin(ScheduleOperation operation, double baseTolerance) {
         int priority = operation.getPriority() == null ? 1 : Math.max(1, Math.min(3, operation.getPriority()));
@@ -373,7 +363,6 @@ public class ScheduleRunService {
         LocalDateTime newStart = LocalDateTime.ofInstant(Instant.parse(request.plannedStart()),
                 SimulatorService.PLANT_ZONE).truncatedTo(ChronoUnit.MINUTES);
         double newMin = SimulatorService.simMinutesOf(newStart);
-        validateManualTimeWindow(newStart);
         if (newMin <= simulator.simMin())
             throw new IllegalArgumentException("новое время в прошлом: сейчас %s"
                     .formatted(SimulatorService.toPlantTime(simulator.simMin())));
@@ -397,7 +386,8 @@ public class ScheduleRunService {
             Simulator.BatteryState snapshot = simulator.snapshotState();
             long from = snapshot.simMin();
             long to = Math.max(from + 1, (long) Math.ceil(adjustedPlan[adjustedPlan.length - 1]));
-            ReplayOut replayed = replayPlan(snapshot, adjustedPlan, from, to);
+            ReplayOut replayed = replayPlan(snapshot, adjustedPlan, from, to,
+                    snapshot.dispatchGapMin());
             active.setMetricsJson(toJson(metricsJson(replayed.metrics(), replayed.skipped(), snapshot)));
             active.setWindowFromMin(from);
             active.setWindowToMin(to);
@@ -421,7 +411,8 @@ public class ScheduleRunService {
                 settings.findFirstByActiveTrue().orElse(null);
         double configuredStep = active != null && active.getStepMinutes() != null && active.getStepMinutes() > 0
                 ? active.getStepMinutes().doubleValue() : simulator.deltaMin();
-        double minGap = ScheduleInput.forcingFloorMin(configuredStep);
+        double minGap = "b1_fifo".equals(run.getAlgorithm()) ? configuredStep
+                : ScheduleInput.forcingFloorMin(configuredStep);
 
         // Ручной перенос меняет только выбранную операцию. Если новое время
         // нарушает порядок серийности или минимальный интервал, отклоняем запрос,
@@ -435,7 +426,7 @@ public class ScheduleRunService {
                                 .formatted(minGap));
             }
         }
-        simulator.applyPlan(plan);
+        simulator.applyPlan(plan, minGap);
         return plan;
     }
 
@@ -445,17 +436,17 @@ public class ScheduleRunService {
      * (последующие сдвигаются позже, порядок тот же).
      */
     private double[] applyManualCarryOver(double[] plan, ScheduleInput input,
-                                          List<ScheduleOperation> manualOps) {
+                                          List<ScheduleOperation> manualOps, double dispatchGap) {
         for (ScheduleOperation manual : manualOps) {
             if (manual.getOvenNumber() == null) continue;
             double wanted = Math.max(SimulatorService.simMinutesOf(manual.getPlannedStart()), input.nowMin());
             for (int k = 0; k < input.horizon(); k++) {
                 if (input.ovens()[k] == manual.getOvenNumber()) {
                     double earliest = k == 0 ? input.nowMin()
-                            : plan[k - 1] + input.minIntervalMin();
+                            : plan[k - 1] + dispatchGap;
                     plan[k] = Math.max(wanted, earliest);
                     for (int j = k + 1; j < plan.length; j++) {
-                        plan[j] = Math.max(plan[j], plan[j - 1] + input.minIntervalMin());
+                        plan[j] = Math.max(plan[j], plan[j - 1] + dispatchGap);
                     }
                     break;
                 }
@@ -464,49 +455,7 @@ public class ScheduleRunService {
         return plan.length == 0 ? plan : ScheduleAlgorithm.monotone(plan);
     }
 
-    /**
-     * Окно смены — жёсткое ограничение для начала операций графика.
-     * Операция длится 30 минут; если она не помещается до конца смены,
-     * переносится на начало следующей смены. Порядок выдач не меняется.
-     */
-    private double[] applyShiftWindow(double[] plan,
-                                      org.example.coke_factory.entity.ScheduleSettings active,
-                                      double minGapMinutes) {
-        if (active == null || active.getShiftStart() == null || active.getShiftEnd() == null
-                || active.getShiftStart().equals(active.getShiftEnd())) return plan;
-
-        java.time.LocalTime shiftStart = active.getShiftStart();
-        java.time.LocalTime shiftEnd = active.getShiftEnd();
-        if (shiftStart.isAfter(shiftEnd)) {
-            throw new IllegalArgumentException("окно смены через полночь пока не поддерживается");
-        }
-
-        LocalDateTime previous = null;
-        for (int i = 0; i < plan.length; i++) {
-            LocalDateTime candidate = SimulatorService.toPlantTime(plan[i]);
-            if (previous != null && candidate.isBefore(previous.plusSeconds(Math.round(minGapMinutes * 60)))) {
-                candidate = previous.plusSeconds(Math.round(minGapMinutes * 60));
-            }
-            LocalDateTime start = candidate.toLocalDate().atTime(shiftStart);
-            LocalDateTime end = candidate.toLocalDate().atTime(shiftEnd);
-            if (candidate.isBefore(start)) {
-                candidate = start;
-            } else if (candidate.plusMinutes(OPERATION_MINUTES).isAfter(end)) {
-                candidate = start.plusDays(1);
-            }
-            // Перенос за границу смены не должен схлопывать несколько операций в один момент.
-            if (previous != null && candidate.isBefore(previous.plusSeconds(Math.round(minGapMinutes * 60)))) {
-                candidate = previous.plusSeconds(Math.round(minGapMinutes * 60));
-                if (candidate.plusMinutes(OPERATION_MINUTES).isAfter(candidate.toLocalDate().atTime(shiftEnd))) {
-                    candidate = candidate.toLocalDate().plusDays(1).atTime(shiftStart);
-                }
-            }
-            previous = candidate;
-            plan[i] = SimulatorService.simMinutesOf(candidate);
-        }
-        return ScheduleAlgorithm.monotone(plan);
-    }
-
+    /** Запись рассчитанного непрерывного графика в БД. */
     private int createOperations(ScheduleRun run, double[] plan, int[] sliceOvens,
                                  List<ScheduleOperation> manualOps, int defaultPriority) {
         // Ручные операции старого прогона переезжают в новый. Для печи с ручной
@@ -567,67 +516,54 @@ public class ScheduleRunService {
     // сравнение алгоритмов на одном входе
     // ------------------------------------------------------------------
 
-    /**
-     * Сравнение алгоритмов: один срез входа, один снимок батареи, для каждого
-     * алгоритма — офлайн-реплей на копии с тем же seed. Случайные отказы за окном
-     * сравнения выключены: сценарий возмущений зафиксирован в снимке, шум не должен
-     * забивать эффект алгоритма. Другая схема серийности меняет порядок выдач,
-     * поэтому для неё батарея пересобирается в стационаре с тем же seed и тем же
-     * модельным временем (реплей той же точки невозможен по построению — порядок другой).
-     */
+    /** Conditional forecast from one frozen snapshot, not a laboratory trial. */
     public CompareResult compare(CompareRequest request) {
         List<String> codes = request.algorithmCodes() == null || request.algorithmCodes().isEmpty()
                 ? ScheduleAlgorithms.all().stream().map(ScheduleAlgorithm::code).toList()
                 : request.algorithmCodes();
-        ru.evraz.koks.sim.SimConfig live = simulator.snapshotState().config();
-        ru.evraz.koks.sim.SimConfig silent = new ru.evraz.koks.sim.SimConfig(
-                live.ovenCount(), live.seriality(), live.cycleMin(), live.cokingMin(),
-                live.toleranceMin(), live.pitchM(), live.pushMin(), live.doorRemoveMin(),
-                live.doorInstallMin(), 0.0, live.pushJamRepairMin(), live.takeMin(),
-                live.unloadMin(), live.loadMin(), live.towerDistanceM(), 0.0,
-                live.ovenFaultRepairMin(), live.seed());
-        Simulator.BatteryState snapshot = simulator.snapshotState().withConfig(silent);
-        ScheduleInput input = simulator.planInput(Integer.MAX_VALUE);
-        double from = snapshot.simMin();
-        double window = request.windowMin() == null || request.windowMin() < 60
-                ? DEFAULT_COMPARE_WINDOW_MIN : request.windowMin();
-
+        Simulator.BatteryState snapshot = simulator.snapshotState();
+        var c = snapshot.config();
+        double window = request.windowMin() == null ? DEFAULT_COMPARE_WINDOW_MIN : request.windowMin();
+        var active = settings.findFirstByActiveTrue().orElse(null);
+        double step = active != null && active.getStepMinutes() != null
+                ? active.getStepMinutes() : Double.NaN;
         boolean otherScheme = request.seriality() != null
-                && !request.seriality().strip().equals(simulator.seriality());
-        Simulator.BatteryState baseSnapshot = null;
+                && !request.seriality().strip().equals(c.seriality());
         if (otherScheme) {
-            ru.evraz.koks.sim.SimConfig reschema = new ru.evraz.koks.sim.SimConfig(
-                    silent.ovenCount(), request.seriality().strip(), silent.cycleMin(), silent.cokingMin(),
-                    silent.toleranceMin(), silent.pitchM(), silent.pushMin(), silent.doorRemoveMin(),
-                    silent.doorInstallMin(), silent.pushJamProb(), silent.pushJamRepairMin(), silent.takeMin(),
-                    silent.unloadMin(), silent.loadMin(), silent.towerDistanceM(), silent.ovenFaultPerHour(),
-                    silent.ovenFaultRepairMin(), silent.seed());
-            Simulator base = new ru.evraz.koks.sim.Simulator(reschema);
-            base.advance((long) Math.ceil(from));
-            baseSnapshot = base.exportState();                  // каждый алгоритм — с чистой точки
+            // Legacy API alternative scheme: clearly not a forecast of the live state.
+            var reschema = new ru.evraz.koks.sim.SimConfig(c.ovenCount(), request.seriality().strip(),
+                    c.cycleMin(), c.cokingMin(), c.toleranceMin(), c.pitchM(), c.pushMin(),
+                    c.doorRemoveMin(), c.doorInstallMin(), 0, c.pushJamRepairMin(), c.takeMin(),
+                    c.unloadMin(), c.loadMin(), c.towerDistanceM(), 0, c.ovenFaultRepairMin(), c.seed());
+            var base = new Simulator(reschema);
+            base.advance(snapshot.simMin());
+            snapshot = base.exportState();
         }
-
+        var result = LiveComparison.run(snapshot, codes, step, window);
         List<CompareRunDto> runRows = new ArrayList<>();
-        for (String code : codes) {
-            ScheduleAlgorithm algo = ScheduleAlgorithms.byCode(code);
-            Simulator.BatteryState base = otherScheme ? baseSnapshot : snapshot;
-            Metrics.Result m = replay(base, algo, from, from + window).metrics();
-            runRows.add(new CompareRunDto(algo.code(), algo.title(), otherScheme ? request.seriality().strip() : simulator.seriality(),
-                    Map.of("late_operations", m.lateCount(),
-                            "total_lateness_min", Math.round(m.totalDelayMin()),
-                            "uniformity", finiteOrNull(m.oeeUniformityPct()),
-                            "idle_min", Math.round(m.machineIdleMin() + m.ovenWaitMin()),
-                            "max_overhold_min", Math.round(m.maxOverholdMin()),
-                            "interval_spread_min", finiteOrNull(m.intervalStdMin()),
-                            "constraint_violations", m.violations())));
+        for (var row : result.rows()) {
+            Metrics.Result m = row.metrics();
+            Map<String, Object> values = new LinkedHashMap<>();
+            values.put("discharges", m.totalDischarges());
+            values.put("late_operations", m.lateCount());
+            values.put("total_lateness_min", finiteOrNull(m.totalDelayMin()));
+            values.put("common_late", row.commonLate());
+            values.put("common_delay_min", finiteOrNull(row.commonDelayMin()));
+            values.put("idle_min", finiteOrNull(m.machineIdleMin()));
+            values.put("oven_wait_min", finiteOrNull(m.ovenWaitMin()));
+            values.put("max_overhold_min", m.totalDischarges() == 0 ? null : finiteOrNull(m.maxOverholdMin()));
+            values.put("interval_spread_min", finiteOrNull(m.intervalStdMin()));
+            values.put("constraint_violations", m.violations());
+            values.put("skipped", row.skipped());
+            runRows.add(new CompareRunDto(row.code(), row.name(), result.seriality(), values));
         }
         String note = otherScheme
-                ? "схема %s: батарея в стационаре на той же модельной минуте, тот же seed — порядок выдач другой, реплей невозможен"
-                        .formatted(request.seriality().strip())
-                : "реплей с той же точки: тот же снимок и seed, случайные отказы за окном выключены";
+                ? "Другая схема: батарея в стационаре, не рабочий снимок"
+                : "Условный прогноз (реплей): состояние и текущие ремонты сохранены, новые случайные отказы отключены";
         audit.log("SCHEDULE_COMPARE", "ScheduleRun", null,
-                "Сравнение на одном входе: %s (%s)".formatted(String.join(", ", codes), note));
-        return new CompareResult(criteria(), runRows, note);
+                "Сравнение: %s (%s)".formatted(String.join(", ", codes), note));
+        return new CompareResult(criteria(), runRows, note, result.fromMin(), result.windowMin(),
+                result.stepMin(), result.toleranceMin(), result.seriality());
     }
 
     /** Результат офлайн-реплея: метрики окна и пропущенные слоты за время реплея. */
@@ -641,32 +577,12 @@ public class ScheduleRunService {
      */
     /** Реплей именно того плана, который будет установлен в живой симулятор. */
     private ReplayOut replayPlan(Simulator.BatteryState snapshot, double[] plan,
-                                 double from, double to) {
+                                 double from, double to, double dispatchGap) {
         Simulator copy = Simulator.restore(snapshot);
         int skippedBefore = copy.skipped();
-        copy.setPlan(plan);
+        copy.setPlan(plan, dispatchGap);
         long target = (long) Math.ceil(to);
         copy.advance(Math.max(1, target - (long) copy.simMinutes()));
-        return new ReplayOut(Metrics.compute(copy, from, to,
-                simulator.toleranceMin(), simulator.cokingMin(), simulator.loadMin()),
-                copy.skipped() - skippedBefore);
-    }
-
-    private ReplayOut replay(Simulator.BatteryState snapshot, ScheduleAlgorithm algo,
-                             double from, double to) {
-        Simulator copy = Simulator.restore(snapshot);
-        org.example.coke_factory.entity.ScheduleSettings active =
-                settings.findFirstByActiveTrue().orElse(null);
-        int skippedBefore = copy.skipped();
-        while (copy.simMinutes() < to - 1e-9) {
-            ScheduleInput input = ScheduleInput.of(copy, Integer.MAX_VALUE,
-                    active != null && active.getStepMinutes() != null && active.getStepMinutes() > 0
-                            ? active.getStepMinutes().doubleValue() : Double.NaN);
-            double[] plan = applyShiftWindow(algo.build(input), active, input.minIntervalMin());
-            copy.setPlan(plan);
-            long target = (long) Math.min(Math.ceil(plan[plan.length - 1]), Math.ceil(to));
-            copy.advance(Math.max(1, target - (long) copy.simMinutes()));
-        }
         return new ReplayOut(Metrics.compute(copy, from, to,
                 simulator.toleranceMin(), simulator.cokingMin(), simulator.loadMin()),
                 copy.skipped() - skippedBefore);
@@ -678,17 +594,22 @@ public class ScheduleRunService {
     public record CriterionDto(String code, String label, String better, String unit) { }
 
     public record CompareResult(List<CriterionDto> criteria, List<CompareRunDto> runs,
-                                String inputNote) { }
+                                String inputNote, double fromMin, double windowMin,
+                                double stepMin, double toleranceMin, String seriality) { }
 
     private static List<CriterionDto> criteria() {
         return List.of(
-                new CriterionDto("late_operations", "Просрочено операций", "lower", "шт"),
-                new CriterionDto("total_lateness_min", "Суммарная просрочка", "lower", "мин"),
-                new CriterionDto("uniformity", "Равномерность ОЕЭ", "higher", "%"),
-                new CriterionDto("idle_min", "Простой", "lower", "мин"),
+                new CriterionDto("discharges", "Выполнено выдач", "higher", "шт"),
+                new CriterionDto("late_operations", "Просрочки по своему плану", "lower", "шт"),
+                new CriterionDto("total_lateness_min", "Задержка по своему плану", "lower", "мин"),
+                new CriterionDto("common_late", "Просрочки по общей сетке", "lower", "шт"),
+                new CriterionDto("common_delay_min", "Задержка по общей сетке", "lower", "мин"),
+                new CriterionDto("idle_min", "Простой машин", "lower", "мин"),
+                new CriterionDto("oven_wait_min", "Ожидание готовых печей", "lower", "мин"),
                 new CriterionDto("max_overhold_min", "Макс. передержка", "lower", "мин"),
-                new CriterionDto("interval_spread_min", "Разброс интервалов", "lower", "мин"),
-                new CriterionDto("constraint_violations", "Нарушений (тех.)", "lower", "шт"));
+                new CriterionDto("interval_spread_min", "Разброс интервалов (СКО)", "lower", "мин"),
+                new CriterionDto("constraint_violations", "Нарушения H1/H4", "lower", "шт"),
+                new CriterionDto("skipped", "Пропущено слотов", "lower", "шт"));
     }
 
     // ------------------------------------------------------------------

@@ -135,7 +135,7 @@ class ScheduleRunServiceTest {
     }
 
     @Test
-    void settingsApplyShiftWindowAndDefaultPriority() {
+    void settingsKeepContinuousProductionAndDefaultPriority() {
         ScheduleSettings active = new ScheduleSettings();
         active.setActive(true);
         active.setStepMinutes(15);
@@ -152,11 +152,11 @@ class ScheduleRunServiceTest {
                 .filter(op -> run.id().equals(op.getRunId()))
                 .toList();
         assertThat(generated).isNotEmpty().allMatch(op -> op.getPriority() == 3);
-        assertThat(generated).allSatisfy(op -> {
-            assertThat(op.getPlannedStart().toLocalTime()).isBetween(
-                    LocalTime.of(8, 0), LocalTime.of(19, 30));
-            assertThat(op.getPlannedEnd().toLocalTime()).isBeforeOrEqualTo(LocalTime.of(20, 0));
-        });
+        assertThat(generated).anySatisfy(op ->
+                assertThat(op.getPlannedStart().toLocalTime()).isAfter(LocalTime.of(20, 0)));
+        for (int i = 1; i < generated.size(); i++)
+            assertThat(java.time.Duration.between(generated.get(i-1).getPlannedStart(),
+                    generated.get(i).getPlannedStart()).toMinutes()).isEqualTo(15);
     }
 
     @Test
@@ -328,7 +328,14 @@ class ScheduleRunServiceTest {
                 List.of("b1_fifo", "b2_idle", "b3_smooth"), null, 1260.0));
 
         assertThat(result.runs()).hasSize(3);
-        assertThat(result.criteria()).isNotEmpty();
+        assertThat(result.criteria()).extracting(ScheduleRunService.CriterionDto::code)
+                .contains("discharges", "common_late", "common_delay_min", "idle_min", "oven_wait_min", "skipped")
+                .doesNotContain("uniformity");
+        assertThat(result.windowMin()).isEqualTo(1260.0);
+        assertThat(result.runs()).allSatisfy(r -> {
+            assertThat(((Number) r.values().get("idle_min")).doubleValue()).isBetween(0.0, 4 * result.windowMin());
+            assertThat(r.values()).containsKeys("common_late", "common_delay_min", "oven_wait_min");
+        });
         assertThat(result.inputNote()).contains("реплей");
         long b1Late = longValue(result.runs().get(0).values().get("late_operations"));
         long b2Late = longValue(result.runs().get(1).values().get("late_operations"));

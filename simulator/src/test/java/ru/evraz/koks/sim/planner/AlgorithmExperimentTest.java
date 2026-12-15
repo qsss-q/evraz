@@ -20,10 +20,15 @@ class AlgorithmExperimentTest {
         var rows = AlgorithmExperiment.run(60).rows();
         assertEquals(138, rows.get(0).discharges());
         assertEquals(138, rows.get(1).discharges());
-        assertEquals(137, rows.get(2).discharges());
-        assertEquals(46, rows.get(1).commonLate());
+        assertEquals(138, rows.get(2).discharges());
+        assertEquals(138, rows.get(0).commonLate());
+        assertEquals(52, rows.get(1).commonLate());
         assertEquals(0, rows.get(1).ownLate());
-        assertEquals(4.9149186, rows.get(2).intervalStdMin(), 1e-6);
+        assertEquals(4.9086564, rows.get(2).intervalStdMin(), 1e-6);
+        assertEquals(0, rows.get(0).intervalStdMin(), 1e-8);
+        assertTrue(rows.get(1).commonDelayMin() < rows.get(0).commonDelayMin());
+        assertTrue(rows.get(1).ovenWaitMin() < rows.get(0).ovenWaitMin());
+        assertTrue(rows.get(2).intervalStdMin() < rows.get(1).intervalStdMin());
     }
     @Test void invalidDuration() { assertThrows(IllegalArgumentException.class, () -> AlgorithmExperiment.run(0)); }
 }

@@ -15,81 +15,56 @@ const ModalOverlay = ({ children, onClose }) => (
 const LiveAlgorithmModal = ({ onClose, onExperiment }) => {
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [busy, setBusy] = useState(true);
 
   useEffect(() => {
     let alive = true;
     compareRuns({ algorithmCodes: ['b1_fifo', 'b2_idle', 'b3_smooth'] })
-      .then((r) => alive && setResult(r))
-      .catch((e) => alive && setError(e.message));
+      .then(r => { if (alive) setResult(r); })
+      .catch(e => { if (alive) setError(e.message); })
+      .finally(() => { if (alive) setBusy(false); });
     return () => { alive = false; };
-  }, []);
+  }, [revision]);
 
-  const betterValue = (criterion, values) => {
-    const v = values[criterion.code];
-    if (v == null) return false;
-    const others = result.runs.map((run) => run.values[criterion.code]).filter((x) => x != null);
-    if (others.length < 2) return false;
-    return criterion.better === 'lower' ? v <= Math.min(...others) : v >= Math.max(...others);
+  const refresh = () => {
+    setBusy(true); setResult(null); setError(''); setRevision(r => r + 1);
   };
+  const fmt = value => Number.isFinite(value) ? value.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) : '—';
+  const names = { b1_fifo: 'B1 · FIFO', b2_idle: 'B2 · Догон', b3_smooth: 'B3 · Сглаживание' };
 
   return (
     <ModalOverlay onClose={onClose}>
-      <div className="bg-white rounded-2xl shadow-xl w-[720px] max-w-[95vw] relative p-7 max-h-[90vh] overflow-y-auto">
+      <div className="bg-white rounded-2xl shadow-xl w-[900px] max-w-[95vw] relative p-6 max-h-[90vh] overflow-y-auto">
         <button onClick={onClose} className="absolute top-4 right-4 text-slate-500 hover:text-slate-800" aria-label="Закрыть">✕</button>
-        <h2 className="text-[17px] font-bold text-slate-800 mb-2">Сравнение алгоритмов планирования</h2>
-        <button type="button" onClick={onExperiment} className="mb-3 border border-blue-200 bg-blue-50 text-blue-700 rounded-md px-3 py-2 text-xs font-semibold">Лабораторный эксперимент →</button>
-  
-        {error && <div className="text-[12px] text-red-600 mb-4">Ошибка сравнения: {error}</div>}
-        {!result && !error && <div className="text-[13px] text-slate-400 py-8 text-center">Считаю реплей трёх алгоритмов…</div>}
-        {result && (
-          <>
-            <table className="w-full text-[12px] text-left">
-              <thead className="text-slate-500 border-b border-slate-200">
-                <tr>
-                  <th className="py-2 pr-2">Показатель</th>
-                  {result.runs.map((run) => (
-                    <th key={run.algorithmCode} className="py-2 px-2 text-center">
-                      {run.algorithmName}
-                      <div className="text-[10px] font-medium text-slate-400">схема {run.seriality}</div>
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="text-slate-700">
-                {result.criteria.map((criterion) => (
-                  <tr key={criterion.code} className="border-b border-slate-100">
-                    <td className="py-2.5 pr-2">
-                      {criterion.label}
-                      <span className="text-[10px] text-slate-400 ml-1">{criterion.unit}</span>
-                    </td>
-                    {result.runs.map((run) => {
-                      const value = run.values[criterion.code];
-                      const best = betterValue(criterion, run.values);
-                      return (
-                        <td key={run.algorithmCode} className={`py-2.5 px-2 text-center ${best ? 'font-bold text-emerald-700' : ''}`}>
-                          {value == null ? '—' : value}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </>
-        )}
+        <h2 className="text-[17px] font-bold text-slate-800 mb-2 pr-6">Прогноз по текущему состоянию</h2>
+        <div className="flex flex-wrap gap-2 mb-4">
+          <button type="button" disabled={busy} onClick={refresh} className="bg-blue-600 text-white disabled:opacity-50 rounded-md px-3 py-2 text-xs font-semibold">{busy ? 'Расчёт…' : 'Пересчитать'}</button>
+          <button type="button" onClick={onExperiment} className="border border-blue-200 bg-blue-50 text-blue-700 rounded-md px-3 py-2 text-xs font-semibold">Лабораторный эксперимент →</button>
+        </div>
+        {error && <div role="alert" className="text-xs text-red-600 mb-4">Ошибка сравнения: {error}</div>}
+        {busy && <div role="status" className="text-sm text-slate-500 py-8 text-center">Расчёт трёх вариантов на одном снимке…</div>}
+        {result && <>
+          <div className="text-xs text-slate-600 mb-3">Снимок: {fmt(result.fromMin)} мин · схема {result.seriality} · шаг {fmt(result.stepMin)} мин · горизонт {fmt(result.windowMin)} мин · допуск {fmt(result.toleranceMin)} мин</div>
+          <div className="overflow-x-auto"><table className="w-full text-[12px] text-left">
+            <thead className="text-slate-500 border-b border-slate-200"><tr><th className="py-2 pr-2">Показатель</th>{result.runs.map(run => <th key={run.algorithmCode} className="py-2 px-2 text-right whitespace-nowrap">{names[run.algorithmCode] ?? run.algorithmName}</th>)}</tr></thead>
+            <tbody className="text-slate-700">{result.criteria.map(criterion => <tr key={criterion.code} className="border-b border-slate-100"><td className="py-2 pr-2">{criterion.label} <span className="text-[10px] text-slate-400">{criterion.unit}</span></td>{result.runs.map(run => <td key={run.algorithmCode} className="py-2 px-2 text-right tabular-nums">{fmt(run.values[criterion.code])}</td>)}</tr>)}</tbody>
+          </table></div>
+          
+        </>}
       </div>
     </ModalOverlay>
   );
 };
 
-// Старое сравнение сохранено; лабораторный режим не использует рабочий снимок.
+// Лаборатория использует отдельную модель, а не рабочий снимок.
 export const AlgorithmModal = ({ onClose }) => {
   const [lab, setLab] = useState(false);
   if (!lab) return <LiveAlgorithmModal onClose={onClose} onExperiment={() => setLab(true)} />;
   return <ModalOverlay onClose={onClose}>
     <div className="bg-white rounded-2xl shadow-xl w-[960px] max-w-[90vw] relative p-6 max-h-[90vh] overflow-y-auto">
       <button onClick={onClose} className="absolute top-4 right-4 text-slate-500" aria-label="Закрыть">✕</button>
-      <button onClick={() => setLab(false)} className="mb-3 text-xs text-blue-700 font-semibold">← Сравнение текущего состояния</button>
+      <button onClick={() => setLab(false)} className="mb-3 text-xs text-blue-700 font-semibold">← Прогноз по текущему состоянию</button>
       <AlgorithmExperiment />
     </div>
   </ModalOverlay>;

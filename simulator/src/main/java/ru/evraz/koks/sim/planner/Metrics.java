@@ -61,7 +61,14 @@ public final class Metrics {
      */
     public static Result compute(Simulator sim, double fromMin, double toMin,
                                  double toleranceMin, double cokingMin, double loadMin) {
-        List<Simulator.DischargeRecord> history = sim.dischargeHistory().stream()
+        return compute(sim, fromMin, toMin, toleranceMin, cokingMin, loadMin, 0);
+    }
+
+    /** A forecast counts only discharges added after its snapshot, even at the start boundary. */
+    public static Result compute(Simulator sim, double fromMin, double toMin,
+                                 double toleranceMin, double cokingMin, double loadMin,
+                                 int historyPrefix) {
+        List<Simulator.DischargeRecord> history = sim.dischargeHistory().stream().skip(historyPrefix)
                 .filter(r -> r.actualMin() >= fromMin - 1e-9 && r.actualMin() <= toMin + 1e-9)
                 .toList();
         int total = history.size();

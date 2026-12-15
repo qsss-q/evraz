@@ -12,9 +12,9 @@ import ru.evraz.koks.sim.Simulator;
  * @param ovens           печи по порядку выдач, начиная с текущей
  * @param readyAtMin      готовность каждой из этих печей к выдаче
  * @param earliestMin     самое раннее физически возможное начало выдачи:
- *                        машины идут подряд без ожидания плана, печь — не раньше
+ *                        машины идут по допустимым слотам с форсированием, печь — не раньше
  *                        готовности и выхода из простоя ({@link Simulator#earliestAhead});
- *                        для слота выведенной печи — текущий момент (слот пропускается)
+ *                        для выведенной печи — не раньше слота и текущего момента (без расхода ресурса)
  * @param nowMin          текущий момент прогона, мин симуляции
  * @param firstSlotMin    базовый слот первой выдачи: нормативная сетка (индекс выдачи + 1)·Δt,
  *                        от которой отсчитываются все три алгоритма
@@ -98,7 +98,7 @@ public record ScheduleInput(
         return new ScheduleInput(
                 sim.ovensAhead(h),
                 sim.readinessAhead(h),
-                sim.earliestAhead(h),
+                sim.earliestAhead(h, step),
                 sim.simMinutes(),
                 (sim.nextIssue() + 1) * step,
                 step,

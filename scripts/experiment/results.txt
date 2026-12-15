@@ -1,3 +1,25 @@
-Result[seed=42, ovenCount=69, seriality=9-2, failureMin=30, fromMin=133.0, windowMin=1680.0, deltaMin=12.173913043478262, toleranceMin=5.0, rows=[Row[code=b1_fifo, name=B1 FIFO, discharges=138, ownLate=21, ownDelayMin=313.1085217391279, commonLate=21, commonDelayMin=313.1085217391315, machineIdleMin=3823.833887638537, ovenWaitMin=369.246608695658, intervalStdMin=3.2354494196857684, maxOverholdMin=11.546782608695594, violations=0], Row[code=b2_idle, name=B2 idle, discharges=138, ownLate=0, ownDelayMin=0.0, commonLate=21, commonDelayMin=313.1085217391315, machineIdleMin=3823.833887638537, ovenWaitMin=369.246608695658, intervalStdMin=3.2354494196857684, maxOverholdMin=11.546782608695594, violations=0], Row[code=b3_smooth, name=B3 smooth, discharges=136, ownLate=0, ownDelayMin=0.0, commonLate=101, commonDelayMin=2287.2603402646155, machineIdleMin=3866.828208013644, ovenWaitMin=2067.125731568969, intervalStdMin=2.3284302380601014, maxOverholdMin=29.85513927781858, violations=0]]]
-Result[seed=42, ovenCount=69, seriality=9-2, failureMin=60, fromMin=133.0, windowMin=1680.0, deltaMin=12.173913043478262, toleranceMin=5.0, rows=[Row[code=b1_fifo, name=B1 FIFO, discharges=138, ownLate=46, ownDelayMin=1454.5016811594137, commonLate=46, commonDelayMin=1454.501681159418, machineIdleMin=3824.0716171071367, ovenWaitMin=780.4347826086992, intervalStdMin=6.8553580473462405, maxOverholdMin=48.21252173913041, violations=0], Row[code=b2_idle, name=B2 idle, discharges=138, ownLate=0, ownDelayMin=0.0, commonLate=46, commonDelayMin=1454.501681159418, machineIdleMin=3824.0716171071367, ovenWaitMin=780.4347826086992, intervalStdMin=6.8553580473462405, maxOverholdMin=48.21252173913041, violations=0], Row[code=b3_smooth, name=B3 smooth, discharges=137, ownLate=0, ownDelayMin=0.0, commonLate=130, commonDelayMin=5625.920356227668, machineIdleMin=3844.11196797386, ovenWaitMin=4004.6946170972205, intervalStdMin=4.914918625910803, maxOverholdMin=59.27076577839989, violations=0]]]
-Result[seed=42, ovenCount=69, seriality=9-2, failureMin=120, fromMin=133.0, windowMin=1680.0, deltaMin=12.173913043478262, toleranceMin=5.0, rows=[Row[code=b1_fifo, name=B1 FIFO, discharges=137, ownLate=96, ownDelayMin=5895.960724637684, commonLate=96, commonDelayMin=5895.960724637687, machineIdleMin=3819.63384913328, ovenWaitMin=3223.4738550724696, intervalStdMin=10.199534737447415, maxOverholdMin=120.53542028985507, violations=1], Row[code=b2_idle, name=B2 idle, discharges=137, ownLate=0, ownDelayMin=0.0, commonLate=96, commonDelayMin=5895.960724637687, machineIdleMin=3819.63384913328, ovenWaitMin=3223.4738550724696, intervalStdMin=10.199534737447415, maxOverholdMin=120.53542028985507, violations=1], Row[code=b3_smooth, name=B3 smooth, discharges=137, ownLate=0, ownDelayMin=0.12376205926867101, commonLate=134, commonDelayMin=12067.008278732235, machineIdleMin=3822.953957933944, ovenWaitMin=8361.662546523687, intervalStdMin=10.107499636203489, maxOverholdMin=120.53542028985507, violations=1]]]
+COKE PLAN — пересчёт после разделения политик диспетчеризации (v2)
+Java 21. B1 = без форсирования; B2/B3 = с разрешённым пределом форсирования.
+Эксперимент 1: 5 режимов × 10 повторов, 1440 мин, seed = 7919 × 1..10.
+Сценарий;Вероятность тугого хода на выдачу;Отказы обогрева на печь·час;В допуске %;Передержки на 100;Средний интервал мин;Среднее число выдач;Средняя сумма задержек мин;Максимальная передержка мин;ΔP к безотказному режиму п.п.
+Без отказов;0.0000;0.0000;100.000000;0.000000;12.173913;118.0;0.000000;3.000000;0.000000
+Штатный режим;0.0040;0.0008;68.289663;29.368118;12.496376;115.1;1243.283362;87.535420;-31.710337
+Отказы выталкивания;0.0200;0.0000;45.596380;47.854948;12.760315;112.1;4029.445020;118.798841;-54.403620
+Отказы обогрева;0.0000;0.0050;24.637057;65.051573;12.602005;113.7;2830.734783;60.000000;-75.362943
+Комбинированный;0.0200;0.0050;19.842407;71.951464;13.203415;108.2;5742.960794;145.070841;-80.157593
+Комбинированный относительно штатного: ΔP = -48.447256 п.п.; частота передержек ×2.449985.
+
+Эксперимент 2: seed 42, 69 печей, 9–2, общий снимок t=133, окно 1680 мин.
+Отказ мин;Алгоритм;Выдачи;Просрочки свой план;Задержка свой план мин;Просрочки общая сетка;Задержка общая сетка мин;Простой машин мин;Ожидание печей мин;СКО интервалов мин;Макс. передержка мин;Нарушения H1/H4
+30;b1_fifo;138;138;3799.888000;138;3799.888000;3837.657656;2118.731478;0.000000;30.535420;0
+30;b2_idle;139;0;0.000000;32;616.181565;3821.834231;490.538319;3.227553;28.798841;0
+30;b3_smooth;138;0;0.000000;126;2830.620920;3837.657656;2060.644340;2.329332;29.577068;0
+60;b1_fifo;138;138;7939.888000;138;7939.888000;3837.584380;4093.802319;0.000000;60.535420;0
+60;b2_idle;138;0;0.000000;52;1809.818203;3828.576806;986.482667;6.855358;58.070841;0
+60;b3_smooth;138;0;0.000000;132;5963.992820;3830.620284;4040.584240;4.908656;59.125860;0
+120;b1_fifo;137;137;16102.352580;137;16102.352580;3827.532294;8400.944000;0.000000;120.535420;1
+120;b2_idle;137;0;0.000000;96;5895.960725;3819.633849;3223.473855;10.199535;120.535420;1
+120;b3_smooth;137;0;0.123762;134;12067.008279;3822.953958;8361.662547;10.107500;120.535420;1
+60 мин: B2 против B1, снижение суммарной задержки от исходной сетки 77.205998%, ожидания готовых печей 75.903021%.
+60 мин: B3 против B2, снижение СКО 28.396790%; ожидание печей ×4.095951.
+СКО B1 близко к нулю из-за постоянного интервала после отказа; это НЕ возврат к графику. Все выводы относятся к заданной модели, не к фактическому предприятию.

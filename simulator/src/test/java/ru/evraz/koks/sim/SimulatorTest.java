@@ -226,11 +226,12 @@ class SimulatorTest {
     }
 
     @Test
-    void singleJam_delay57AndHalf_andRecovery3MinPerCycle() {
-        // Замер из docs/09 §7, теперь фиксируется тестом: тугой ход 60 мин →
+    void singleJam_withForcing_delay57AndHalf_andRecovery3MinPerCycle() {
+        // Исторический замер из docs/09 §7: исполнение с разрешённым форсированием, тугой ход 60 мин →
         // первая задержка ≈ 57,5 мин; печь, принявшая удар, отыгрывает
         // запас батареи (840 − 830 − 2 − 5) по 3 мин за оборот.
         var sim = new Simulator(cfg(830, 0.0));
+        sim.setPlan(new double[0], ru.evraz.koks.sim.planner.ScheduleInput.forcingFloorMin(sim.deltaMin()));
         sim.advance(13);                             // первая выдача прошла
         sim.injectFailure(Simulator.FailureType.PUSH_JAM);
         sim.advance(5L * 840);
@@ -259,10 +260,25 @@ class SimulatorTest {
     }
 
     @Test
+    void noForcingBaseline_keepsShiftAfterJam() {
+        var sim = new Simulator(cfg(830, 0.0));
+        sim.advance(13);
+        sim.injectFailure(Simulator.FailureType.PUSH_JAM);
+        sim.advance(3L * 840);
+        var history = sim.dischargeHistory();
+        assertTrue(history.get(2).actualMin() - history.get(2).plannedMin() > 50);
+        for (int i = 3; i < history.size(); i++)
+            assertTrue(history.get(i).actualMin() - history.get(i-1).actualMin() >= sim.deltaMin() - 1e-8);
+        var last = history.get(history.size()-1);
+        assertTrue(last.actualMin() - last.plannedMin() > 50, "B1 не форсирует поток");
+    }
+
+    @Test
     void machineKinematics_respectForcingFloor() {
         // docs/05 §9: форсированный интервал не может быть меньше 60/(4,9 + 2) ≈ 8,7 мин.
         // Кинематика машин сама держит пол: замер по фактическим выдачам.
         var sim = new Simulator(cfg(830, 0.0));
+        sim.setPlan(new double[0], ru.evraz.koks.sim.planner.ScheduleInput.forcingFloorMin(sim.deltaMin()));
         sim.advance(13);
         sim.injectFailure(Simulator.FailureType.PUSH_JAM);
         sim.advance(840);

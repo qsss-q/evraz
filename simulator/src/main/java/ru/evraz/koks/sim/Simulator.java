@@ -13,7 +13,8 @@ import java.util.Random;
  * <ul>
  *   <li>выдачи следуют в порядке, заданном серийностью (docs/05 §2), — это жёсткое
  *       ограничение; времена задаёт план ({@link #setPlan}), без плана — базовая сетка
- *       k·Δt, Δt = T_цикл / N;</li>
+ *       k·Δt, Δt = T_цикл / N. Без форсирования (B1) фактический
+ *       шаг не меньше Δt, для B2/B3 действует меньший разрешённый шаг;</li>
  *   <li>комплект машин: коксовыталкиватель (КВ), двересъёмная машина (ДСМ),
  *       тушильный вагон (ТВ), углезагрузочный вагон (УВ). Каждая машина
  *       имеет позицию вдоль батареи, свою кинематику и занятость;</li>
@@ -76,6 +77,8 @@ public final class Simulator {
     /** План выдач: плановое время начала выталкивания для выдач, начиная с индекса planStart. */
     private double[] plan = new double[0];
     private int planStart;
+    /** Политика диспетчеризации: минимальный фактический интервал между выдачами. */
+    private double dispatchGapMin;
     /** Печь выведена оператором (ремонт, вне серии): её выдачи пропускаются до возврата. */
     private final boolean[] ovenUnavailable;
     /** Слотов, пропущенных из-за недоступных печей. */
@@ -102,6 +105,8 @@ public final class Simulator {
         this.cfg = Objects.requireNonNull(cfg, "config");
         this.order = Seriality.dischargeOrder(cfg.ovenCount(), Seriality.Scheme.parse(cfg.seriality()));
         this.deltaMin = cfg.cycleMin() / cfg.ovenCount();
+        // Без выбранного алгоритма — консервативный FIFO без форсирования.
+        this.dispatchGapMin = deltaMin;
         this.rng = new Random(cfg.seed());
         this.readyAt = new double[cfg.ovenCount() + 1];
         this.heatRecoverAt = new double[cfg.ovenCount() + 1];
@@ -183,12 +188,20 @@ public final class Simulator {
      * План выдач — вход симулятора: плановое время начала выталкивания для
      * последовательных выдач, начиная с текущей. План задаёт только времена:
      * порядок печей не меняется (ограничение серийности H1). Печь выдаётся не раньше
-     * плана, своей готовности и освобождения машин. За пределами плана выдачи идут
-     * по базовой сетке k·Δt.
+     * плана, своей готовности, освобождения машин и выбранного интервала диспетчеризации.
+     * За пределами плана слоты продолжаются от последнего планового времени.
      *
      * @param plannedStartsMin плановые времена по порядку выдач, не убывают
      */
     public void setPlan(double[] plannedStartsMin) {
+        // Совместимость с ручными/внешними планами: общий предел форсирования.
+        setPlan(plannedStartsMin, forcingFloorMin(deltaMin));
+    }
+
+    /** План и явная политика исполнения. B1 не форсирует поток, B2/B3 могут. */
+    public void setPlan(double[] plannedStartsMin, double minGapMin) {
+        if (!Double.isFinite(minGapMin) || minGapMin <= 0)
+            throw new IllegalArgumentException("минимальный интервал выдач должен быть положительным");
         double[] accepted = plannedStartsMin == null ? new double[0] : plannedStartsMin.clone();
         for (int i = 0; i < accepted.length; i++) {
             if (!Double.isFinite(accepted[i]))
@@ -199,6 +212,16 @@ public final class Simulator {
         }
         plan = accepted;
         planStart = nextIssue;
+        dispatchGapMin = minGapMin;
+    }
+
+    public double dispatchGapMin() { return dispatchGapMin; }
+
+    private static double forcingFloorMin(double step) { return 60.0 / (60.0 / step + 2.0); }
+
+    private double lastActualStart() {
+        return dischargeHistory.isEmpty() ? Double.NEGATIVE_INFINITY
+                : dischargeHistory.get(dischargeHistory.size() - 1).actualMin();
     }
 
     /** Плановое время выдачи с индексом issueIndex: из плана, дальше — базовая сетка k·Δt. */
@@ -238,12 +261,22 @@ public final class Simulator {
 
     /**
      * Самое раннее физически возможное начало ближайших выдач — вход планировщика:
-     * машины идут подряд, не ожидая плана, печь выдаётся не раньше своей готовности
+     * машины идут в режиме B2, соблюдая базовые слоты и предел форсирования; печь выдаётся не раньше своей готовности
      * и выхода из простоя. Текущий простой машин учитывается; будущие отказы
      * выталкивания — нет (оптимистичный предел). Живой прогон не затрагивается:
      * расчёт идёт на клонах комплекта. Слот выведенной печи машин не занимает.
      */
     public double[] earliestAhead(int count) {
+        return earliestAhead(count, deltaMin);
+    }
+
+    /** Прогноз B2: общие физические ограничения, сетка и предел форсирования. */
+    public double[] earliestAhead(int count, double stepMin) {
+        return predictStarts(count, k -> (nextIssue + k + 1) * stepMin, forcingFloorMin(stepMin));
+    }
+
+    private double[] predictStarts(int count, java.util.function.IntToDoubleFunction slots, double gap) {
+        double previous = lastActualStart();
         int n = Math.max(0, Math.min(count, order.length));
         List<Machine> kit = clonedKit();
         double[] ready = readyAt.clone();
@@ -251,7 +284,7 @@ public final class Simulator {
         for (int k = 0; k < n; k++) {
             int p = order[(nextIssue + k) % order.length];
             if (ovenUnavailable[p]) {
-                out[k] = simMin;            // слот пропускается — цепочку машин не трогаем
+                out[k] = Math.max(simMin, slots.applyAsDouble(k)); // пропуск не расходует ресурс
                 continue;
             }
             double pitch = cfg.pitchM();
@@ -261,8 +294,10 @@ public final class Simulator {
             double t = Math.max(ready[p], kv.readyAt(p, pitch));
             t = Math.max(t, tv.readyAt(p, pitch));
             t = Math.max(t, dm.readyAt(p, pitch) + cfg.doorRemoveMin());
-            out[k] = Math.max(t, simMin);   // в прошлом начинать нельзя
+            out[k] = Math.max(Math.max(t, simMin),
+                    Math.max(slots.applyAsDouble(k), previous + gap));
             runKit(kit, ready, p, out[k], cfg.pushMin(), false);
+            previous = out[k];
         }
         return out;
     }
@@ -347,7 +382,8 @@ public final class Simulator {
     /** Момент начала выталкивания для выдачи печи p по плану planned. */
     private double pushStartFor(int p, double planned) {
         double pitch = cfg.pitchM();
-        double t = Math.max(planned, readyAt[p]);
+        double t = Math.max(Math.max(planned, readyAt[p]),
+                Math.max(simMin, lastActualStart() + dispatchGapMin));
         t = Math.max(t, pusher.readyAt(p, pitch));
         t = Math.max(t, quenchCar.readyAt(p, pitch));
         // дверь должна быть снята до начала выталкивания
@@ -374,9 +410,10 @@ public final class Simulator {
         }
         double pushEnd = pushStart + pushDur;
 
-        if (readyAt[p] > planned + 1e-9) {
+        if (pushStart - planned > cfg.toleranceMin() + 1e-9) {
             events.add(new Event(m(pushStart), Event.Type.LATE, p,
-                    "печь не была готова к плану, опоздание %.1f мин".formatted(readyAt[p] - planned)));
+                    "выдача позже плана на %.1f мин (допуск %.0f)"
+                            .formatted(pushStart - planned, cfg.toleranceMin())));
             lateCount++;
         }
         if (pushStart - readyAt[p] > cfg.toleranceMin() + 1e-9) {
@@ -484,11 +521,7 @@ public final class Simulator {
     /** Копия комплекта машин для расчётов без воздействия на живой прогон. */
     private List<Machine> clonedKit() {
         List<Machine> clones = new ArrayList<>(4);
-        for (Machine mch : machines()) {
-            Machine clone = new Machine(mch.kind, mch.name, mch.pos());
-            clone.restoreState(mch.exportState());
-            clones.add(clone);
-        }
+        for (Machine mch : machines()) clones.add(mch.copyForPrediction());
         return clones;
     }
 
@@ -535,6 +568,9 @@ public final class Simulator {
     // --- служебные поиски ближайших событий ---
 
     private int earliestHeatFault() {
+        // A forecast can restore a snapshot with previously sampled future faults.
+        // A zero rate disables those events too, without canceling current repairs.
+        if (cfg.ovenFaultPerHour() <= 0) return -1;
         int p = -1; double best = Double.MAX_VALUE;
         for (int i = 1; i <= cfg.ovenCount(); i++)
             if (heatRecoverAt[i] <= simMin && nextHeatFaultAt[i] < best) { best = nextHeatFaultAt[i]; p = i; }
@@ -580,6 +616,7 @@ public final class Simulator {
      * @param machines          машины комплекта: ДСМ, КВ, ТВ, УВ
      * @param events            журнал событий в порядке добавления
      * @param dischargeHistory  фактические выдачи, от ранней к поздней
+     * @param dispatchGapMin    минимальный фактический интервал; null в старых снимках
      */
     public record BatteryState(
             int formatVersion,
@@ -602,7 +639,22 @@ public final class Simulator {
             List<OvenSnapshot> ovens,
             List<Machine.Snapshot> machines,
             List<Event> events,
-            List<DischargeRecord> dischargeHistory) {
+            List<DischargeRecord> dischargeHistory,
+            Double dispatchGapMin) {
+
+        /** Старый конструктор для исходников/тестов формата 2. */
+        public BatteryState(int formatVersion, SimConfig config, long simMin, int nextIssue,
+                            int lastDischargeOven, int discharges, int lateCount, int overholdCount,
+                            int pushJams, int ovenFaults, boolean forcedPushJam, long randomDraws,
+                            int planStart, double[] planStartsMin, boolean[] ovenUnavailable,
+                            int skipped, long revision, List<OvenSnapshot> ovens,
+                            List<Machine.Snapshot> machines, List<Event> events,
+                            List<DischargeRecord> dischargeHistory) {
+            this(formatVersion, config, simMin, nextIssue, lastDischargeOven, discharges,
+                    lateCount, overholdCount, pushJams, ovenFaults, forcedPushJam, randomDraws,
+                    planStart, planStartsMin, ovenUnavailable, skipped, revision, ovens, machines,
+                    events, dischargeHistory, null);
+        }
 
         /** Тот же снимок с другой конфигурацией — например, для офлайн-реплея
          *  со случайными отказами, выключенными на время сравнения алгоритмов. */
@@ -610,7 +662,7 @@ public final class Simulator {
             return new BatteryState(formatVersion, replacement, simMin, nextIssue,
                     lastDischargeOven, discharges, lateCount, overholdCount, pushJams,
                     ovenFaults, forcedPushJam, randomDraws, planStart, planStartsMin,
-                    ovenUnavailable, skipped, revision, ovens, machines, events, dischargeHistory);
+                    ovenUnavailable, skipped, revision, ovens, machines, events, dischargeHistory, dispatchGapMin);
         }
     }
 
@@ -640,7 +692,7 @@ public final class Simulator {
                 randomDraws, planStart, plan.clone(), ovenUnavailable.clone(), skipped, revision,
                 List.copyOf(ovens),
                 machines().stream().map(Machine::exportState).toList(),
-                List.copyOf(events), List.copyOf(dischargeHistory));
+                List.copyOf(events), List.copyOf(dischargeHistory), dispatchGapMin);
     }
 
     /**
@@ -697,6 +749,14 @@ public final class Simulator {
         sim.skipped = state.skipped();
         sim.revision = state.revision();
 
+        // В старых JSON поле отсутствует: восстанавливаем прежний тип ручного
+        // плана с общим пределом; без плана — базовый режим без форсирования.
+        Double savedGap = state.dispatchGapMin();
+        if (savedGap != null && (!Double.isFinite(savedGap) || savedGap <= 0))
+            throw new IllegalArgumentException("некорректный интервал диспетчеризации в снимке");
+        sim.dispatchGapMin = savedGap != null ? savedGap
+                : state.planStartsMin() != null && state.planStartsMin().length > 0
+                    ? forcingFloorMin(sim.deltaMin) : sim.deltaMin;
         sim.planStart = state.planStart();
         sim.plan = state.planStartsMin() == null ? new double[0] : state.planStartsMin().clone();
         for (double t : sim.plan) {
@@ -709,6 +769,10 @@ public final class Simulator {
 
         sim.events.addAll(withoutNulls(state.events(), "events"));
         sim.dischargeHistory.addAll(withoutNulls(state.dischargeHistory(), "dischargeHistory"));
+        if (savedGap == null) {
+            sim.lateCount = (int) sim.dischargeHistory.stream()
+                    .filter(r -> r.actualMin() - r.plannedMin() > cfg.toleranceMin() + 1e-9).count();
+        }
 
         // Поток случайных чисел восстанавливается без смены генератора: тот же seed
         // и столько же вызовов, сколько было к моменту снимка.
@@ -776,14 +840,15 @@ public final class Simulator {
 
     /**
      * Прогноз ближайших выдач: печь, плановый слот, готовность и оценка начала.
-     * Для ближайшей выдачи учитывается текущая занятость машин; для следующих —
-     * только слот и готовность печи (без учёта будущих простоев).
+     * Прогноз выполняется на копии комплекта машин с текущей политикой выдач;
+     * неизвестные будущие отказы не прогнозируются.
      *
      * @param limit сколько выдач вернуть, не больше числа печей в обороте
      */
     public List<PlannedDischarge> forecast(int limit) {
         int n = Math.max(0, Math.min(limit, order.length));
         List<PlannedDischarge> out = new ArrayList<>(n);
+        double[] predicted = predictStarts(order.length, k -> plannedSlot(nextIssue + k), dispatchGapMin);
         // Времена берутся по индексу выдачи, а не по позиции в списке: пропуск
         // выведенной печи не сдвигает слоты остальных.
         for (int k = 0; out.size() < n && k < order.length; k++) {
@@ -791,7 +856,7 @@ public final class Simulator {
             int p = order[idx % order.length];
             if (ovenUnavailable[p]) continue;
             double planned = plannedSlot(idx);
-            double start = out.isEmpty() ? pushStartFor(p, planned) : Math.max(planned, readyAt[p]);
+            double start = predicted[k];
             out.add(new PlannedDischarge(p, planned, readyAt[p], start));
         }
         return out;
